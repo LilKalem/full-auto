@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { createInitialRunState } from '../../background/runner';
+import { buildRuntimeDebugPrompt } from '../../shared/ai-prompt';
 import { createEmptyDataset } from '../../shared/dataset-io';
 import {
   createPhase2DemoBundle,
@@ -13,9 +14,11 @@ import {
   clampBottomPanelHeight,
   DEFAULT_BOTTOM_PANEL_HEIGHT,
   DEFAULT_FAVORITE_ACTIONS,
+  DEFAULT_MCP_CONFIG,
   deleteDataset,
   deleteScenario,
   getDataset,
+  getMcpConfig,
   getScenario,
   getUiPrefs,
   listDatasetIndex,
@@ -30,6 +33,9 @@ import type {
   DatasetIndexEntry,
   DatasetModel,
   FolderItem,
+  McpBridgeConfig,
+  McpBridgeStatus,
+  PageStateSnapshot,
   PickedElementInfo,
   PickerMode,
   RecorderState,
@@ -41,13 +47,14 @@ import type {
   ThemeId,
 } from '../../shared/types';
 import { BackgroundBridge } from '../bridge';
+import { AiTab, type AiSubTab } from './AiTab';
 import { BottomPanel } from './BottomPanel';
 import { DatasetTab } from './DatasetTab';
-import { IconExternalLink, IconPalette, IconSettings, IconTable, IconZap } from './Icons';
+import { IconExternalLink, IconPalette, IconSettings, IconSparkles, IconTable, IconZap } from './Icons';
 import { ScenarioTab } from './ScenarioTab';
 import { SettingsTab } from './SettingsTab';
 
-type TopTab = 'scenario' | 'dataset' | 'settings';
+type TopTab = 'scenario' | 'dataset' | 'ai' | 'settings';
 
 export function App() {
   const [topTab, setTopTab] = useState<TopTab>('scenario');
@@ -80,6 +87,17 @@ export function App() {
   } | null>(null);
   const [runState, setRunState] = useState<RunState>(createInitialRunState());
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [aiSubTab, setAiSubTab] = useState<AiSubTab>('prompt');
+  const [aiGoal, setAiGoal] = useState('');
+  const [aiPrivacyMode, setAiPrivacyMode] = useState(true);
+  const [aiStates, setAiStates] = useState<PageStateSnapshot[]>([]);
+  const [aiPasteText, setAiPasteText] = useState('');
+  const [mcpConfig, setMcpConfig] = useState<McpBridgeConfig>({ ...DEFAULT_MCP_CONFIG });
+  const [mcpStatus, setMcpStatus] = useState<McpBridgeStatus>({
+    state: 'disabled',
+    port: DEFAULT_MCP_CONFIG.port,
+  });
+  const [mcpNotice, setMcpNotice] = useState<{ kind: 'info' | 'warn'; text: string } | null>(null);
   const bridgeRef = useRef<BackgroundBridge | null>(null);
   const lastDatasetRevisionRef = useRef<number>(0);
   const scenarioRef = useRef<ScenarioFile | null>(null);
@@ -144,6 +162,8 @@ export function App() {
     setFavoriteActions(prefs.favoriteActions);
     setBottomPanelHeight(clampBottomPanelHeight(prefs.bottomPanelHeight, window.innerHeight));
     setBottomPanelCollapsed(prefs.bottomPanelCollapsed);
+    const savedMcp = await getMcpConfig();
+    setMcpConfig(savedMcp);
   };
 
   useEffect(() => {
@@ -194,8 +214,23 @@ export function App() {
             setRuntimeError(err instanceof Error ? err.message : String(err));
           });
       },
+      onMcpStatus: (status) => {
+        setMcpStatus(status);
+      },
+      onMcpDraftPushed: (payload) => {
+        void reloadAllDataFromStorage();
+        const extra =
+          payload.riskyCount > 0 || payload.warningCount > 0
+            ? ` (${payload.warningCount} peringatan${payload.riskyCount > 0 ? `, ${payload.riskyCount} aksi sensitif` : ''})`
+            : '';
+        setMcpNotice({
+          kind: payload.riskyCount > 0 ? 'warn' : 'info',
+          text: `Draft baru dari MCP: "${payload.scenarioName}"${extra}. Tinjau lalu klik Jalankan.`,
+        });
+      },
     });
     bridgeRef.current = bridge;
+    bridge.getMcpStatus();
 
     void reloadAllDataFromStorage();
 
@@ -364,6 +399,50 @@ export function App() {
     await persistActive(withFreshId);
   };
 
+  const handleImportAiBundle = async (
+    imported: ScenarioFile,
+    newDataset: DatasetModel | null,
+    linkDatasetId?: string
+  ) => {
+    let resolvedDatasetId = linkDatasetId ?? imported.datasetId;
+    if (newDataset) {
+      await persistDataset(newDataset);
+      resolvedDatasetId = newDataset.id;
+    }
+    const withFreshId: ScenarioFile = {
+      ...imported,
+      id: createId(),
+      datasetId: resolvedDatasetId,
+    };
+    await persistActive(withFreshId);
+    setAiPasteText('');
+    setTopTab('scenario');
+  };
+
+  const handleCopyAiDebug = async (): Promise<boolean> => {
+    if (!scenario) return false;
+    let currentSnapshot: PageStateSnapshot | null = null;
+    try {
+      currentSnapshot = (await bridgeRef.current?.captureAiSnapshot(aiPrivacyMode)) ?? null;
+    } catch {
+      currentSnapshot = null;
+    }
+    const text = buildRuntimeDebugPrompt({
+      scenario,
+      runState,
+      activeDataset: dataset,
+      currentSnapshot,
+      privacyMode: aiPrivacyMode,
+    });
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      setRuntimeError('Gagal menyalin Debug Report ke clipboard.');
+      return false;
+    }
+  };
+
   const handleSaveScenarioData = async (steps: StepItem[], folders: FolderItem[]) => {
     if (!scenario) return;
     await persistActive({ ...scenario, steps, folders });
@@ -455,7 +534,13 @@ export function App() {
     <div class="app-shell">
       <header class="app-header">
         <div class="brand">
-          <span class="brand-dot" />
+          <img
+            src="./icons/icon48.png"
+            alt="Full Auto"
+            width={18}
+            height={18}
+            style={{ borderRadius: '4px', display: 'block', flexShrink: 0 }}
+          />
           <span>Full Auto</span>
         </div>
         <div class="header-actions">
@@ -506,6 +591,14 @@ export function App() {
         </button>
         <button
           type="button"
+          class={`tab-btn ${topTab === 'ai' ? 'active' : ''}`}
+          onClick={() => handleChangeTopTab('ai')}
+        >
+          <IconSparkles size={13} />
+          <span>AI</span>
+        </button>
+        <button
+          type="button"
           class={`tab-btn ${topTab === 'settings' ? 'active' : ''}`}
           onClick={() => handleChangeTopTab('settings')}
         >
@@ -518,6 +611,15 @@ export function App() {
         <div class="alert-banner error" style={{ margin: '8px 10px 0' }}>
           <span>{runtimeError}</span>
           <button type="button" class="btn-icon" onClick={() => setRuntimeError(null)}>
+            ✕
+          </button>
+        </div>
+      )}
+
+      {mcpNotice && (
+        <div class={`alert-banner ${mcpNotice.kind === 'warn' ? 'warn' : 'info'}`} style={{ margin: '8px 10px 0' }}>
+          <span>{mcpNotice.text}</span>
+          <button type="button" class="btn-icon" onClick={() => setMcpNotice(null)}>
             ✕
           </button>
         </div>
@@ -616,6 +718,35 @@ export function App() {
         <div class="main-pane">
           <div class="empty-state">Memuat dataset...</div>
         </div>
+      ) : topTab === 'ai' ? (
+        <AiTab
+          subTab={aiSubTab}
+          onChangeSubTab={setAiSubTab}
+          goal={aiGoal}
+          onChangeGoal={setAiGoal}
+          privacyMode={aiPrivacyMode}
+          onChangePrivacyMode={setAiPrivacyMode}
+          states={aiStates}
+          onChangeStates={setAiStates}
+          pasteText={aiPasteText}
+          onChangePasteText={setAiPasteText}
+          activeScenario={scenario}
+          activeDataset={dataset}
+          mcpConnected={mcpStatus.state === 'connected'}
+          onCaptureSnapshot={(pm, label) => {
+            if (!bridgeRef.current) {
+              return Promise.reject(new Error('Koneksi background belum siap.'));
+            }
+            return bridgeRef.current.captureAiSnapshot(pm, label);
+          }}
+          onPreflightSelectors={(targets) => {
+            if (!bridgeRef.current) {
+              return Promise.reject(new Error('Koneksi background belum siap.'));
+            }
+            return bridgeRef.current.preflightAiSelectors(targets, aiPrivacyMode);
+          }}
+          onImportAiBundle={handleImportAiBundle}
+        />
       ) : (
         <SettingsTab
           scenario={scenario}
@@ -625,6 +756,13 @@ export function App() {
           onChangeTheme={handleChangeTheme}
           onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
           onDataRestored={reloadAllDataFromStorage}
+          mcpConfig={mcpConfig}
+          mcpStatus={mcpStatus}
+          onSaveMcpConfig={(cfg) => {
+            setMcpConfig(cfg);
+            bridgeRef.current?.setMcpConfig(cfg);
+          }}
+          onReconnectMcp={() => bridgeRef.current?.reconnectMcp()}
         />
       )}
 
@@ -667,6 +805,7 @@ export function App() {
         onOverlayShow={(opacity, message) => bridgeRef.current?.showOverlay(opacity, message)}
         onOverlayHide={() => bridgeRef.current?.hideOverlay()}
         onClearLogs={() => bridgeRef.current?.clearLogs()}
+        onCopyAiDebug={scenario ? handleCopyAiDebug : undefined}
       />
     </div>
   );

@@ -3,6 +3,7 @@ import type {
   ActionType,
   DatasetIndexEntry,
   DatasetModel,
+  McpBridgeConfig,
   ScenarioFile,
   ScenarioIndexEntry,
   ThemeId,
@@ -12,6 +13,7 @@ import type {
 const SCENARIOS_INDEX_KEY = 'scenarios_index';
 const DATASETS_INDEX_KEY = 'datasets_index';
 const UI_PREFS_KEY = 'ui_prefs';
+const MCP_CONFIG_KEY = 'mcp_bridge_config';
 const scenarioKey = (id: string) => `scenario:${id}`;
 const datasetKey = (id: string) => `dataset:${id}`;
 
@@ -232,5 +234,44 @@ export async function saveUiPrefs(prefs: Partial<UiPrefs>): Promise<UiPrefs> {
         : current.favoriteActions,
   };
   await chrome.storage.local.set({ [UI_PREFS_KEY]: next });
+  return next;
+}
+
+export const DEFAULT_MCP_CONFIG: McpBridgeConfig = {
+  enabled: false,
+  port: 39393,
+  token: '',
+  enforcePrivacy: true,
+};
+
+export function sanitizeMcpPort(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(num)) return DEFAULT_MCP_CONFIG.port;
+  const intPort = Math.floor(num);
+  if (intPort < 1024 || intPort > 65535) return DEFAULT_MCP_CONFIG.port;
+  return intPort;
+}
+
+export async function getMcpConfig(): Promise<McpBridgeConfig> {
+  const result = await chrome.storage.local.get(MCP_CONFIG_KEY);
+  const raw = result[MCP_CONFIG_KEY] as Partial<McpBridgeConfig> | undefined;
+  return {
+    enabled: Boolean(raw?.enabled),
+    port: sanitizeMcpPort(raw?.port),
+    token: typeof raw?.token === 'string' ? raw.token : '',
+    enforcePrivacy: typeof raw?.enforcePrivacy === 'boolean' ? raw.enforcePrivacy : true,
+  };
+}
+
+export async function saveMcpConfig(patch: Partial<McpBridgeConfig>): Promise<McpBridgeConfig> {
+  const current = await getMcpConfig();
+  const next: McpBridgeConfig = {
+    enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : current.enabled,
+    port: patch.port !== undefined ? sanitizeMcpPort(patch.port) : current.port,
+    token: patch.token !== undefined ? String(patch.token).trim() : current.token,
+    enforcePrivacy:
+      patch.enforcePrivacy !== undefined ? Boolean(patch.enforcePrivacy) : current.enforcePrivacy,
+  };
+  await chrome.storage.local.set({ [MCP_CONFIG_KEY]: next });
   return next;
 }

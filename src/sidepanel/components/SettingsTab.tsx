@@ -1,4 +1,4 @@
-import { useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   detectBackupCredentials,
   exportAllDataToBackup,
@@ -6,9 +6,9 @@ import {
   validateBackupFile,
   type FullBackupFile,
 } from '../../shared/backup';
-import { THEME_PRESETS } from '../../shared/storage';
-import type { ScenarioFile, ThemeId } from '../../shared/types';
-import { IconAlertTriangle, IconDownload, IconUpload, IconX } from './Icons';
+import { DEFAULT_MCP_CONFIG, sanitizeMcpPort, THEME_PRESETS } from '../../shared/storage';
+import type { McpBridgeConfig, McpBridgeStatus, ScenarioFile, ThemeId } from '../../shared/types';
+import { IconAlertTriangle, IconCheck, IconCopy, IconDownload, IconUpload, IconX } from './Icons';
 
 interface SettingsTabProps {
   scenario: ScenarioFile;
@@ -18,6 +18,31 @@ interface SettingsTabProps {
   onChangeTheme: (theme: ThemeId) => void;
   onUpdateSettings: (patch: Partial<ScenarioFile['settings']>) => void;
   onDataRestored: () => Promise<void> | void;
+  mcpConfig?: McpBridgeConfig;
+  mcpStatus?: McpBridgeStatus;
+  onSaveMcpConfig?: (cfg: McpBridgeConfig) => Promise<void> | void;
+  onReconnectMcp?: () => void;
+}
+
+function generatePairingToken(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function formatMcpStatusLabel(status?: McpBridgeStatus): { label: string; cls: string } {
+  switch (status?.state) {
+    case 'connected':
+      return { label: 'Tersambung', cls: 'ai-badge-ok' };
+    case 'connecting':
+      return { label: 'Menyambung...', cls: 'ai-badge-info' };
+    case 'auth_failed':
+      return { label: 'Token Ditolak', cls: 'ai-badge-error' };
+    case 'disconnected':
+      return { label: 'Menunggu Server', cls: 'ai-badge-warn' };
+    default:
+      return { label: 'Nonaktif', cls: '' };
+  }
 }
 
 export function SettingsTab({
@@ -28,6 +53,10 @@ export function SettingsTab({
   onChangeTheme,
   onUpdateSettings,
   onDataRestored,
+  mcpConfig,
+  mcpStatus,
+  onSaveMcpConfig,
+  onReconnectMcp,
 }: SettingsTabProps) {
   const { settings } = scenario;
   const restoreInputRef = useRef<HTMLInputElement>(null);
@@ -37,6 +66,21 @@ export function SettingsTab({
     warningCount: number;
   } | null>(null);
   const [pendingRestore, setPendingRestore] = useState<FullBackupFile | null>(null);
+  const [mcpDraft, setMcpDraft] = useState<McpBridgeConfig>(mcpConfig ?? { ...DEFAULT_MCP_CONFIG });
+  const [portText, setPortText] = useState<string>(
+    String(mcpConfig?.port ?? DEFAULT_MCP_CONFIG.port)
+  );
+  const [showToken, setShowToken] = useState(false);
+  const [mcpNotice, setMcpNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  const [tokenCopied, setTokenCopied] = useState(false);
+  const [configCopied, setConfigCopied] = useState(false);
+
+  useEffect(() => {
+    if (mcpConfig) {
+      setMcpDraft(mcpConfig);
+      setPortText(String(mcpConfig.port));
+    }
+  }, [mcpConfig?.enabled, mcpConfig?.port, mcpConfig?.token, mcpConfig?.enforcePrivacy]);
 
   const downloadBackupJson = (backup: FullBackupFile) => {
     const json = JSON.stringify(backup, null, 2);
@@ -273,6 +317,222 @@ export function SettingsTab({
           </div>
         )}
       </div>
+
+      {onSaveMcpConfig && (
+        <div class="settings-card">
+          <div class="mcp-status-row">
+            <strong>MCP Bridge Lokal (Opsional)</strong>
+            <span class={`ai-badge ${formatMcpStatusLabel(mcpStatus).cls}`}>
+              {formatMcpStatusLabel(mcpStatus).label}
+            </span>
+          </div>
+          <div class="muted" style={{ fontSize: '11px' }}>
+            Ekstensi berjalan normal tanpa MCP. AI via MCP hanya dapat membaca halaman,
+            memvalidasi, dan mengirim draft — tombol <strong>Jalankan</strong> tetap di tangan Anda.
+          </div>
+
+          <label class="checkbox-row">
+            <input
+              type="checkbox"
+              checked={mcpDraft.enabled}
+              onChange={(e) => {
+                const checked = (e.currentTarget as HTMLInputElement).checked;
+                const cleanPort = sanitizeMcpPort(portText);
+                const nextCfg: McpBridgeConfig = {
+                  ...mcpDraft,
+                  enabled: checked,
+                  port: cleanPort,
+                };
+                setMcpDraft(nextCfg);
+                setMcpNotice(null);
+                if (!checked && mcpConfig?.enabled) {
+                  setPortText(String(cleanPort));
+                  void Promise.resolve(onSaveMcpConfig(nextCfg)).then(() => {
+                    setMcpNotice({ kind: 'info', text: 'MCP Bridge dinonaktifkan.' });
+                  });
+                }
+              }}
+            />
+            <span>Aktifkan MCP Bridge lokal (127.0.0.1)</span>
+          </label>
+
+          {mcpDraft.enabled && (
+            <div class="mcp-form-body">
+              <div class="field">
+                <label>Port WebSocket Lokal (1024–65535)</label>
+                <input
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  value={portText}
+                  onInput={(e) => {
+                    setPortText((e.currentTarget as HTMLInputElement).value);
+                  }}
+                  onBlur={() => {
+                    const clean = sanitizeMcpPort(portText);
+                    setPortText(String(clean));
+                    setMcpDraft((prev) => ({ ...prev, port: clean }));
+                  }}
+                />
+              </div>
+
+              <div class="field">
+                <label>Pairing Token</label>
+                <div class="mcp-token-row">
+                  <input
+                    type={showToken ? 'text' : 'password'}
+                    class="mono-input"
+                    value={mcpDraft.token}
+                    placeholder="Klik Buat Token atau tempel token..."
+                    onInput={(e) =>
+                      setMcpDraft((prev) => ({
+                        ...prev,
+                        token: (e.currentTarget as HTMLInputElement).value,
+                      }))
+                    }
+                  />
+                  <button
+                    type="button"
+                    class="btn-icon mcp-toggle-btn"
+                    onClick={() => setShowToken((p) => !p)}
+                  >
+                    {showToken ? 'Tutup' : 'Lihat'}
+                  </button>
+                </div>
+                <div class="toolbar-row" style={{ marginTop: '4px' }}>
+                  <button
+                    type="button"
+                    class="btn-icon"
+                    onClick={() => {
+                      setMcpDraft((prev) => ({ ...prev, token: generatePairingToken() }));
+                      setMcpNotice({
+                        kind: 'info',
+                        text: 'Token baru dibuat. Klik "Simpan & Terapkan".',
+                      });
+                    }}
+                  >
+                    Buat Token
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-icon"
+                    disabled={!mcpDraft.token.trim()}
+                    onClick={() => {
+                      void navigator.clipboard.writeText(mcpDraft.token.trim()).then(() => {
+                        setTokenCopied(true);
+                        setTimeout(() => setTokenCopied(false), 1500);
+                      });
+                    }}
+                  >
+                    {tokenCopied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                    <span>{tokenCopied ? 'Disalin' : 'Salin Token'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <label class="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={mcpDraft.enforcePrivacy}
+                  onChange={(e) =>
+                    setMcpDraft((prev) => ({
+                      ...prev,
+                      enforcePrivacy: (e.currentTarget as HTMLInputElement).checked,
+                    }))
+                  }
+                />
+                <span>Paksa Mode Privasi untuk permintaan MCP</span>
+              </label>
+
+              {mcpStatus?.lastError && (
+                <div class="alert-banner warn" style={{ fontSize: '11px' }}>
+                  <span>{mcpStatus.lastError}</span>
+                </div>
+              )}
+
+              <div class="toolbar-row">
+                <button
+                  type="button"
+                  class="btn-primary"
+                  onClick={() => {
+                    const cleanPort = sanitizeMcpPort(portText);
+                    const trimmedToken = mcpDraft.token.trim();
+                    setPortText(String(cleanPort));
+                    if (!trimmedToken) {
+                      setMcpNotice({
+                        kind: 'error',
+                        text: 'Pairing token wajib diisi. Klik "Buat Token" terlebih dahulu.',
+                      });
+                      return;
+                    }
+                    const finalCfg: McpBridgeConfig = {
+                      ...mcpDraft,
+                      port: cleanPort,
+                      token: trimmedToken,
+                    };
+                    setMcpDraft(finalCfg);
+                    void Promise.resolve(onSaveMcpConfig(finalCfg)).then(() => {
+                      setMcpNotice({
+                        kind: 'info',
+                        text: `Konfigurasi MCP disimpan (127.0.0.1:${cleanPort}).`,
+                      });
+                    });
+                  }}
+                >
+                  Simpan &amp; Terapkan
+                </button>
+                {mcpConfig?.enabled && mcpConfig.token.trim() && onReconnectMcp && (
+                  <button type="button" onClick={onReconnectMcp}>
+                    Sambung Ulang
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={!mcpDraft.token.trim()}
+                  onClick={() => {
+                    const cleanPort = sanitizeMcpPort(portText);
+                    const snippet = JSON.stringify(
+                      {
+                        mcpServers: {
+                          'full-auto': {
+                            command: 'node',
+                            args: ['<PATH_KE_REPO>/mcp-bridge/src/index.mjs'],
+                            env: {
+                              FULL_AUTO_MCP_PORT: String(cleanPort),
+                              FULL_AUTO_MCP_TOKEN: mcpDraft.token.trim(),
+                            },
+                          },
+                        },
+                      },
+                      null,
+                      2
+                    );
+                    void navigator.clipboard.writeText(snippet).then(() => {
+                      setConfigCopied(true);
+                      setTimeout(() => setConfigCopied(false), 1800);
+                    });
+                  }}
+                >
+                  {configCopied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                  <span>{configCopied ? 'Config Disalin!' : 'Salin Config MCP'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {mcpNotice && (
+            <div
+              class={`alert-banner ${mcpNotice.kind === 'error' ? 'error' : ''}`}
+              style={{ fontSize: '11px' }}
+            >
+              <span>{mcpNotice.text}</span>
+              <button type="button" class="btn-icon" onClick={() => setMcpNotice(null)}>
+                <IconX size={11} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

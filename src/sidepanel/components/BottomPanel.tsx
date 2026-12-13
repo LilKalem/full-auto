@@ -7,7 +7,7 @@ import {
   resolveBottomPanelDragRelease,
 } from '../../shared/storage';
 import type { LogEntry, LoopSnapshot, ScenarioSettings } from '../../shared/types';
-import { IconChevronDown, IconChevronUp, IconCopy, IconEraser, IconLayers } from './Icons';
+import { IconChevronDown, IconChevronUp, IconCopy, IconEraser, IconLayers, IconSparkles } from './Icons';
 
 interface BottomPanelProps {
   logs: LogEntry[];
@@ -23,6 +23,7 @@ interface BottomPanelProps {
   onOverlayShow: (opacity: number, message: string) => void;
   onOverlayHide: () => void;
   onClearLogs: () => void;
+  onCopyAiDebug?: () => Promise<boolean> | boolean;
 }
 
 export const VAR_PREVIEW_LIMIT = 160;
@@ -60,10 +61,13 @@ export function BottomPanel({
   onOverlayShow,
   onOverlayHide,
   onClearLogs,
+  onCopyAiDebug,
 }: BottomPanelProps) {
   const [tab, setTab] = useState<'log' | 'overlay' | 'var' | 'info'>('log');
   const [logFilter, setLogFilter] = useState<'all' | 'error' | 'warn'>('all');
   const [copied, setCopied] = useState(false);
+  const [debugCopying, setDebugCopying] = useState(false);
+  const [debugCopied, setDebugCopied] = useState(false);
   const [expandedVars, setExpandedVars] = useState<Record<string, boolean>>({});
   const [copiedVarKey, setCopiedVarKey] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -119,6 +123,20 @@ export function BottomPanel({
       setTimeout(() => setCopied(false), 1500);
     } catch {
       // Ignore clipboard failure
+    }
+  };
+
+  const handleCopyDebug = async () => {
+    if (!onCopyAiDebug || debugCopying) return;
+    setDebugCopying(true);
+    try {
+      const ok = await onCopyAiDebug();
+      if (ok) {
+        setDebugCopied(true);
+        setTimeout(() => setDebugCopied(false), 1800);
+      }
+    } finally {
+      setDebugCopying(false);
     }
   };
 
@@ -379,6 +397,18 @@ export function BottomPanel({
               >
                 Warn ({warnCount})
               </button>
+              {onCopyAiDebug && (
+                <button
+                  type="button"
+                  class={`log-filter-btn log-filter-debug ${errorCount > 0 ? 'btn-debug-ai' : ''}`}
+                  disabled={logs.length === 0 || debugCopying}
+                  title="Salin paket Debug Report (step gagal + log + snapshot ter-mask) untuk AI"
+                  onClick={() => void handleCopyDebug()}
+                >
+                  <IconSparkles size={11} />
+                  <span>{debugCopying ? '...' : debugCopied ? 'Disalin' : 'Debug AI'}</span>
+                </button>
+              )}
             </div>
             <div class="log-list">
               {visibleLogs.length === 0 ? (

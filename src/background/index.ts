@@ -1,12 +1,39 @@
-import { getDataset, saveDataset } from '../shared/storage';
-import type { FrameSummary } from '../shared/iframe';
+import { ALL_ACTION_IDS } from '../shared/actions';
+import { maskSensitiveText, sanitizeUrlForPrompt } from '../shared/ai-privacy';
+import { buildCompactActionSpec, buildRuntimeDebugPrompt } from '../shared/ai-prompt';
+import {
+  buildDatasetModelFromTemplate,
+  mergePreflightResults,
+  validateAiScenarioInput,
+} from '../shared/ai-validator';
+import { filterChildFrames, parseIframeTarget, type FrameSummary } from '../shared/iframe';
+import { createId } from '../shared/schema';
+import {
+  getDataset,
+  getMcpConfig,
+  getScenario,
+  getUiPrefs,
+  listDatasetIndex,
+  saveDataset,
+  saveMcpConfig,
+  saveScenario,
+  saveUiPrefs,
+} from '../shared/storage';
+import { indexToColLetters } from '../shared/template';
 import type {
   ActionResult,
+  AiSelectorCheckHit,
+  AiSelectorCheckQuery,
   BgToContentMessage,
   BgToSidePanelMessage,
   ContentToBgMessage,
+  McpBridgeConfig,
   OverlayPayload,
+  PageFrameSnapshot,
+  PageStateSnapshot,
   PickerMode,
+  PreflightSelectorResult,
+  PreflightSelectorTarget,
   RecordedStepDraft,
   RecorderState,
   RunState,
@@ -15,6 +42,7 @@ import type {
   SuggestedElement,
 } from '../shared/types';
 import { CdpController, type CdpEventListener, type CdpTransport } from './cdp';
+import { McpBridgeClient } from './mcp-client';
 import { isRestrictedUrl, WorkflowRunner, type RunnerEnv } from './runner';
 
 const SESSION_STATE_KEY = 'active_run_state';
@@ -448,6 +476,476 @@ void chrome.storage.session
     // Ignore hydration failure
   });
 
+async function resolveTargetTab(tabId?: number): Promise<chrome.tabs.Tab | null> {
+  if (typeof tabId === 'number') {
+    const tab = await env.getTab(tabId);
+    return (tab as chrome.tabs.Tab | null) ?? null;
+  }
+  return ((await env.getActiveTab()) as chrome.tabs.Tab | null) ?? null;
+}
+
+async function captureTabSnapshot(
+  tabId: number | undefined,
+  privacyMode: boolean,
+  stateLabel?: string
+): Promise<PageStateSnapshot> {
+  const active = await resolveTargetTab(tabId);
+  if (typeof active?.id !== 'number') {
+    throw new Error('Tidak ada tab aktif yang ditemukan.');
+  }
+  if (isRestrictedUrl(active.url)) {
+    throw new Error('Tidak dapat memotret halaman internal browser.');
+  }
+
+  const topRes = await sendTopFrameMessageSafe<{
+    ok: boolean;
+    frame?: PageFrameSnapshot;
+    error?: string;
+  }>(active.id, {
+    type: 'AI_CAPTURE_FRAME_SNAPSHOT',
+    privacyMode,
+    maxInteractive: 120,
+  });
+  if (!topRes?.ok || !topRes.frame) {
+    throw new Error(topRes?.error ?? 'Gagal memotret frame utama halaman.');
+  }
+
+  const childFrames: PageFrameSnapshot[] = [];
+  try {
+    const allFrames = await env.listTabFrames(active.id);
+    const children = allFrames.filter(
+      (f) => f.frameId !== 0 && /^https?:\/\//i.test(f.url) && !isRestrictedUrl(f.url)
+    );
+    for (let i = 0; i < children.length && i < 8; i++) {
+      const cf = children[i];
+      try {
+        const frameRes = (await env.sendMessageToFrame(active.id, cf.frameId, {
+          type: 'AI_CAPTURE_FRAME_SNAPSHOT',
+          privacyMode,
+          maxInteractive: 60,
+        })) as { ok: boolean; frame?: PageFrameSnapshot };
+        if (frameRes?.ok && frameRes.frame) {
+          childFrames.push({
+            ...frameRes.frame,
+            frameId: cf.frameId,
+            frameIndex: i + 1,
+          });
+        }
+      } catch {
+        // Skip unreachable cross-origin/sandboxed child frames
+      }
+    }
+  } catch {
+    // Continue with top frame snapshot only
+  }
+
+  const topFrame: PageFrameSnapshot = {
+    ...topRes.frame,
+    frameId: 0,
+    frameIndex: 0,
+  };
+  const title = active.title || topFrame.title || '';
+  return {
+    id: createId(),
+    label: stateLabel?.trim() || title || topFrame.url,
+    capturedAt: new Date().toISOString(),
+    url: topFrame.url,
+    title,
+    privacyMode,
+    topFrame,
+    childFrames,
+  };
+}
+
+async function preflightTabSelectors(
+  tabId: number | undefined,
+  targets: PreflightSelectorTarget[],
+  privacyMode = true
+): Promise<{ results: PreflightSelectorResult[]; pageUrl?: string }> {
+  const active = await resolveTargetTab(tabId);
+  if (typeof active?.id !== 'number') {
+    throw new Error('Tidak ada tab aktif untuk pengecekan selector.');
+  }
+  if (isRestrictedUrl(active.url)) {
+    throw new Error('Preflight selector tidak dapat berjalan di halaman internal browser.');
+  }
+
+  const hitMap = new Map<string, AiSelectorCheckHit>();
+  const topQueries: AiSelectorCheckQuery[] = [];
+  const iframeTargets: Array<{ id: string; rawTarget: string }> = [];
+
+  targets.forEach((t, idx) => {
+    const id = String(idx);
+    if (t.kind === 'iframe') {
+      iframeTargets.push({ id, rawTarget: t.rawTarget });
+    } else {
+      topQueries.push({ id, kind: t.kind, query: t.selector });
+    }
+  });
+
+  if (topQueries.length > 0) {
+    const topRes = await sendTopFrameMessageSafe<{
+      ok: boolean;
+      hits?: AiSelectorCheckHit[];
+      error?: string;
+    }>(active.id, {
+      type: 'AI_CHECK_SELECTORS',
+      queries: topQueries,
+    });
+    if (topRes?.ok && Array.isArray(topRes.hits)) {
+      for (const h of topRes.hits) hitMap.set(h.id, h);
+    }
+  }
+
+  if (iframeTargets.length > 0) {
+    const allFrames = await env.listTabFrames(active.id);
+    const perFrameQueries = new Map<number, AiSelectorCheckQuery[]>();
+    for (const it of iframeTargets) {
+      const parsed = parseIframeTarget(it.rawTarget);
+      const matchingFrames = filterChildFrames(allFrames, parsed);
+      if (matchingFrames.length === 0) {
+        hitMap.set(it.id, { id: it.id, matchCount: 0 });
+        continue;
+      }
+      for (const f of matchingFrames) {
+        const list = perFrameQueries.get(f.frameId) ?? [];
+        list.push({ id: it.id, kind: 'selector', query: parsed.selector });
+        perFrameQueries.set(f.frameId, list);
+      }
+    }
+
+    for (const [frameId, queries] of perFrameQueries.entries()) {
+      try {
+        const frameRes = (await env.sendMessageToFrame(active.id, frameId, {
+          type: 'AI_CHECK_SELECTORS',
+          queries,
+        })) as { ok: boolean; hits?: AiSelectorCheckHit[] };
+        if (frameRes?.ok && Array.isArray(frameRes.hits)) {
+          for (const h of frameRes.hits) {
+            const prev = hitMap.get(h.id);
+            if (h.syntaxError) {
+              hitMap.set(h.id, h);
+            } else if (!prev) {
+              hitMap.set(h.id, h);
+            } else if (!prev.syntaxError) {
+              hitMap.set(h.id, {
+                ...prev,
+                matchCount: Math.max(0, prev.matchCount) + Math.max(0, h.matchCount),
+              });
+            }
+          }
+        }
+      } catch {
+        // Skip unreachable frame
+      }
+    }
+  }
+
+  const results: PreflightSelectorResult[] = targets.map((t, idx) => {
+    const hit = hitMap.get(String(idx)) ?? { id: String(idx), matchCount: 0 };
+    if (hit.syntaxError) {
+      return {
+        stepIndex: t.stepIndex,
+        stepId: t.stepId,
+        action: t.action,
+        rawTarget: t.rawTarget,
+        kind: t.kind,
+        matchCount: -1,
+        status: 'invalid_syntax',
+        detail: hit.syntaxError,
+      };
+    }
+    if (hit.matchCount === 1) {
+      return {
+        stepIndex: t.stepIndex,
+        stepId: t.stepId,
+        action: t.action,
+        rawTarget: t.rawTarget,
+        kind: t.kind,
+        matchCount: 1,
+        status: 'ok',
+        detail: '1 elemen visible cocok',
+      };
+    }
+    if (hit.matchCount > 1) {
+      return {
+        stepIndex: t.stepIndex,
+        stepId: t.stepId,
+        action: t.action,
+        rawTarget: t.rawTarget,
+        kind: t.kind,
+        matchCount: hit.matchCount,
+        status: 'ambiguous',
+        detail: `${hit.matchCount} elemen cocok (ambigu)`,
+      };
+    }
+    return {
+      stepIndex: t.stepIndex,
+      stepId: t.stepId,
+      action: t.action,
+      rawTarget: t.rawTarget,
+      kind: t.kind,
+      matchCount: 0,
+      status: t.afterNavigationOrClick ? 'missing_dynamic' : 'missing_initial',
+      detail: t.afterNavigationOrClick
+        ? 'Belum muncul (mungkin tampil setelah navigasi/klik)'
+        : 'Tidak ditemukan di halaman aktif',
+    };
+  });
+
+  return {
+    results,
+    pageUrl: active.url ? sanitizeUrlForPrompt(active.url, privacyMode) : undefined,
+  };
+}
+
+let currentMcpConfig: McpBridgeConfig = {
+  enabled: false,
+  port: 39393,
+  token: '',
+  enforcePrivacy: true,
+};
+
+async function resolveActiveDatasetForMcp(explicitDatasetId?: string) {
+  if (explicitDatasetId) {
+    const found = await getDataset(explicitDatasetId);
+    if (found) return found;
+  }
+  const prefs = await getUiPrefs();
+  if (prefs.lastScenarioId) {
+    const sc = await getScenario(prefs.lastScenarioId);
+    if (sc?.datasetId) {
+      const ds = await getDataset(sc.datasetId);
+      if (ds) return ds;
+    }
+  }
+  if (prefs.lastDatasetId) {
+    const ds = await getDataset(prefs.lastDatasetId);
+    if (ds) return ds;
+  }
+  const idx = await listDatasetIndex();
+  if (idx.length > 0) {
+    return getDataset(idx[0].id);
+  }
+  return null;
+}
+
+async function handleMcpRpc(method: string, params: Record<string, unknown>): Promise<unknown> {
+  const effectivePrivacy = currentMcpConfig.enforcePrivacy
+    ? true
+    : params.privacyMode !== false;
+
+  switch (method) {
+    case 'get_spec':
+      return {
+        spec: buildCompactActionSpec(),
+        version: '1.0.0',
+        actionCount: ALL_ACTION_IDS.length,
+      };
+
+    case 'list_tabs': {
+      const tabs = await chrome.tabs.query({ windowType: 'normal' });
+      return {
+        tabs: tabs.map((t) => ({
+          id: t.id,
+          index: t.index,
+          active: Boolean(t.active),
+          title: t.title ?? '',
+          url: sanitizeUrlForPrompt(t.url ?? '', effectivePrivacy),
+        })),
+      };
+    }
+
+    case 'inspect_page': {
+      const tabId = typeof params.tabId === 'number' ? params.tabId : undefined;
+      const stateLabel = typeof params.stateLabel === 'string' ? params.stateLabel : undefined;
+      const snapshot = await captureTabSnapshot(tabId, effectivePrivacy, stateLabel);
+      return { snapshot, privacyEnforced: currentMcpConfig.enforcePrivacy };
+    }
+
+    case 'get_dataset_schema': {
+      const explicitId = typeof params.datasetId === 'string' ? params.datasetId : undefined;
+      const datasets = await listDatasetIndex();
+      const active = await resolveActiveDatasetForMcp(explicitId);
+      if (!active) {
+        return { activeDataset: null, datasets };
+      }
+      const headers = active.hasHeader && active.rows.length > 0 ? active.rows[0] : [];
+      const dataRows = active.hasHeader ? active.rows.slice(1) : active.rows;
+      const colCount = Math.max(
+        headers.length,
+        active.rows.reduce((max, r) => Math.max(max, r.length), 0)
+      );
+      const columns = Array.from({ length: colCount }, (_, i) => ({
+        letter: indexToColLetters(i),
+        header: headers[i] ?? '',
+      }));
+      const sampleRow =
+        dataRows.length > 0
+          ? dataRows[0].map((cell) =>
+              effectivePrivacy ? maskSensitiveText(cell) : cell.slice(0, 60)
+            )
+          : undefined;
+      return {
+        activeDataset: {
+          id: active.id,
+          name: active.name,
+          hasHeader: active.hasHeader,
+          rowCount: dataRows.length,
+          columns,
+          sampleRow,
+        },
+        datasets,
+      };
+    }
+
+    case 'validate_scenario': {
+      const rawJson =
+        typeof params.rawJson === 'string'
+          ? params.rawJson
+          : params.rawJson !== undefined
+            ? JSON.stringify(params.rawJson)
+            : '';
+      const datasetId = typeof params.datasetId === 'string' ? params.datasetId : undefined;
+      const activeDataset = await resolveActiveDatasetForMcp(datasetId);
+      let report = validateAiScenarioInput(rawJson, { activeDataset });
+
+      const runPreflight = params.runPreflight !== false;
+      let preflightNote: string | undefined;
+      if (report.scenario && runPreflight && report.preflightTargets.length > 0) {
+        try {
+          const tabId = typeof params.tabId === 'number' ? params.tabId : undefined;
+          const pf = await preflightTabSelectors(tabId, report.preflightTargets, effectivePrivacy);
+          report = mergePreflightResults(report, pf.results, pf.pageUrl);
+        } catch (err) {
+          preflightNote = `Preflight skipped: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+      return preflightNote ? { ...report, preflightNote } : report;
+    }
+
+    case 'push_scenario_draft': {
+      const rawJson =
+        typeof params.rawJson === 'string'
+          ? params.rawJson
+          : params.rawJson !== undefined
+            ? JSON.stringify(params.rawJson)
+            : '';
+      const activeDataset = await resolveActiveDatasetForMcp();
+      const report = validateAiScenarioInput(rawJson, { activeDataset });
+      if (!report.ok || !report.scenario) {
+        return {
+          saved: false,
+          blocked: true,
+          errors: report.errors,
+          warnings: report.warnings,
+          message: 'Blocked by Hard Block validation errors. Fix errors before pushing.',
+        };
+      }
+
+      let linkedDatasetId = report.scenario.datasetId;
+      const shouldCreateDataset = params.createDatasetFromTemplate !== false;
+      if (report.datasetTemplate && shouldCreateDataset) {
+        const ds = buildDatasetModelFromTemplate(report.datasetTemplate);
+        const savedDs = await saveDataset(ds);
+        linkedDatasetId = savedDs.id;
+        await saveUiPrefs({ lastDatasetId: savedDs.id });
+      } else if (typeof params.linkDatasetId === 'string' && params.linkDatasetId.trim()) {
+        const existingDs = await getDataset(params.linkDatasetId.trim());
+        if (existingDs) {
+          linkedDatasetId = existingDs.id;
+          await saveUiPrefs({ lastDatasetId: existingDs.id });
+        }
+      }
+
+      const savedScenario = await saveScenario({
+        ...report.scenario,
+        id: createId(),
+        datasetId: linkedDatasetId,
+      });
+      await saveUiPrefs({ lastScenarioId: savedScenario.id });
+
+      broadcast({
+        type: 'MCP_DRAFT_PUSHED',
+        scenarioId: savedScenario.id,
+        scenarioName: savedScenario.name,
+        datasetId: linkedDatasetId,
+        warningCount: report.warnings.length,
+        riskyCount: report.riskySteps.length,
+      });
+
+      return {
+        saved: true,
+        scenarioId: savedScenario.id,
+        scenarioName: savedScenario.name,
+        datasetId: linkedDatasetId,
+        warnings: report.warnings,
+        riskySteps: report.riskySteps,
+        credentialFindings: report.credentialFindings,
+        message: 'Draft saved in Full Auto. Ask user to review and click Run in the Side Panel.',
+      };
+    }
+
+    case 'get_last_run_report': {
+      const state = runner.getState();
+      const prefs = await getUiPrefs();
+      const targetScenarioId = state.scenarioId ?? prefs.lastScenarioId;
+      const scenario = targetScenarioId ? await getScenario(targetScenarioId) : null;
+      const activeDataset = scenario?.datasetId
+        ? await getDataset(scenario.datasetId)
+        : await resolveActiveDatasetForMcp();
+
+      let currentSnapshot: PageStateSnapshot | null = null;
+      if (params.includeLiveSnapshot !== false) {
+        try {
+          currentSnapshot = await captureTabSnapshot(undefined, effectivePrivacy);
+        } catch {
+          currentSnapshot = null;
+        }
+      }
+
+      const reportMarkdown = scenario
+        ? buildRuntimeDebugPrompt({
+            scenario,
+            runState: state,
+            activeDataset,
+            currentSnapshot,
+            privacyMode: effectivePrivacy,
+          })
+        : 'No scenario found for last run.';
+
+      return {
+        runState: {
+          status: state.status,
+          scenarioName: state.scenarioName,
+          failedStepId: state.failedStepId,
+          currentIndex: state.currentIndex,
+          totalSteps: state.totalSteps,
+          activeLoop: state.activeLoop,
+          lastLogs: state.logs.slice(-15),
+        },
+        reportMarkdown,
+      };
+    }
+
+    default:
+      throw new Error(`Method not allowed or unknown: ${method}`);
+  }
+}
+
+const mcpClient = new McpBridgeClient(handleMcpRpc, (status) => {
+  broadcast({ type: 'MCP_STATUS_SYNC', status });
+});
+
+void getMcpConfig()
+  .then((cfg) => {
+    currentMcpConfig = cfg;
+    mcpClient.applyConfig(cfg);
+  })
+  .catch(() => {
+    // Stay dormant if storage read fails
+  });
+
 function configureSidePanel(): void {
   if (chrome.sidePanel?.setPanelBehavior) {
     void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {
@@ -650,6 +1148,10 @@ chrome.runtime.onConnect.addListener((port) => {
     active: pickerState.active,
     mode: pickerState.mode,
   } satisfies BgToSidePanelMessage);
+  port.postMessage({
+    type: 'MCP_STATUS_SYNC',
+    status: mcpClient.getStatus(),
+  } satisfies BgToSidePanelMessage);
 
   port.onMessage.addListener((msg: SidePanelToBgMessage) => {
     if (!msg || typeof msg !== 'object') return;
@@ -669,6 +1171,10 @@ chrome.runtime.onConnect.addListener((port) => {
         type: 'PICKER_STATE',
         active: pickerState.active,
         mode: pickerState.mode,
+      } satisfies BgToSidePanelMessage);
+      port.postMessage({
+        type: 'MCP_STATUS_SYNC',
+        status: mcpClient.getStatus(),
       } satisfies BgToSidePanelMessage);
       return;
     }
@@ -854,6 +1360,78 @@ chrome.runtime.onConnect.addListener((port) => {
           } catch {
             // Ignore hide failure on restricted pages
           }
+        }
+      })();
+      return;
+    }
+
+    if (msg.type === 'GET_MCP_STATUS') {
+      port.postMessage({
+        type: 'MCP_STATUS_SYNC',
+        status: mcpClient.getStatus(),
+      } satisfies BgToSidePanelMessage);
+      return;
+    }
+
+    if (msg.type === 'SET_MCP_CONFIG') {
+      void (async () => {
+        const saved = await saveMcpConfig(msg.config);
+        currentMcpConfig = saved;
+        mcpClient.applyConfig(saved);
+        broadcast({ type: 'MCP_STATUS_SYNC', status: mcpClient.getStatus() });
+      })();
+      return;
+    }
+
+    if (msg.type === 'RECONNECT_MCP') {
+      mcpClient.reconnectNow();
+      return;
+    }
+
+    if (msg.type === 'AI_CAPTURE_SNAPSHOT') {
+      void (async () => {
+        try {
+          const snapshot = await captureTabSnapshot(undefined, msg.privacyMode, msg.stateLabel);
+          port.postMessage({
+            type: 'AI_SNAPSHOT_RESULT',
+            requestId: msg.requestId,
+            ok: true,
+            snapshot,
+          } satisfies BgToSidePanelMessage);
+        } catch (err) {
+          port.postMessage({
+            type: 'AI_SNAPSHOT_RESULT',
+            requestId: msg.requestId,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          } satisfies BgToSidePanelMessage);
+        }
+      })();
+      return;
+    }
+
+    if (msg.type === 'AI_PREFLIGHT_SELECTORS') {
+      void (async () => {
+        try {
+          const { results, pageUrl } = await preflightTabSelectors(
+            undefined,
+            msg.targets,
+            msg.privacyMode ?? true
+          );
+          port.postMessage({
+            type: 'AI_PREFLIGHT_RESULT',
+            requestId: msg.requestId,
+            ok: true,
+            results,
+            pageUrl,
+          } satisfies BgToSidePanelMessage);
+        } catch (err) {
+          port.postMessage({
+            type: 'AI_PREFLIGHT_RESULT',
+            requestId: msg.requestId,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          } satisfies BgToSidePanelMessage);
         }
       })();
       return;

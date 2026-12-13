@@ -1,7 +1,14 @@
+import { createId } from '../shared/schema';
 import type {
   BgToSidePanelMessage,
+  McpBridgeConfig,
+  McpBridgeStatus,
+  McpDraftPushedPayload,
+  PageStateSnapshot,
   PickedElementInfo,
   PickerMode,
+  PreflightSelectorResult,
+  PreflightSelectorTarget,
   RecordedStepDraft,
   RecorderState,
   RunState,
@@ -21,6 +28,8 @@ export interface BridgeEventHandlers {
   onSuggestResult?: (items: SuggestedElement[]) => void;
   onRecorderState?: (state: RecorderState) => void;
   onRecorderStep?: (draft: RecordedStepDraft) => void;
+  onMcpStatus?: (status: McpBridgeStatus) => void;
+  onMcpDraftPushed?: (payload: McpDraftPushedPayload) => void;
 }
 
 export class BackgroundBridge {
@@ -31,6 +40,10 @@ export class BackgroundBridge {
   private readonly onState: StateListener;
   private readonly onError: ErrorListener;
   private handlers: BridgeEventHandlers = {};
+  private pendingRequests = new Map<
+    string,
+    { resolve: (value: unknown) => void; reject: (err: Error) => void; timer: number }
+  >();
 
   constructor(onState: StateListener, onError: ErrorListener) {
     this.onState = onState;
@@ -76,6 +89,38 @@ export class BackgroundBridge {
           this.handlers.onRecorderState?.(msg.state);
         } else if (msg.type === 'RECORDER_STEP') {
           this.handlers.onRecorderStep?.(msg.draft);
+        } else if (msg.type === 'AI_SNAPSHOT_RESULT') {
+          const pending = this.pendingRequests.get(msg.requestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingRequests.delete(msg.requestId);
+            if (msg.ok && msg.snapshot) {
+              pending.resolve(msg.snapshot);
+            } else {
+              pending.reject(new Error(msg.error ?? 'Gagal memotret halaman.'));
+            }
+          }
+        } else if (msg.type === 'AI_PREFLIGHT_RESULT') {
+          const pending = this.pendingRequests.get(msg.requestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingRequests.delete(msg.requestId);
+            if (msg.ok && msg.results) {
+              pending.resolve({ results: msg.results, pageUrl: msg.pageUrl });
+            } else {
+              pending.reject(new Error(msg.error ?? 'Gagal mengecek selector di halaman aktif.'));
+            }
+          }
+        } else if (msg.type === 'MCP_STATUS_SYNC') {
+          this.handlers.onMcpStatus?.(msg.status);
+        } else if (msg.type === 'MCP_DRAFT_PUSHED') {
+          this.handlers.onMcpDraftPushed?.({
+            scenarioId: msg.scenarioId,
+            scenarioName: msg.scenarioName,
+            datasetId: msg.datasetId,
+            warningCount: msg.warningCount,
+            riskyCount: msg.riskyCount,
+          });
         }
       });
 
@@ -165,9 +210,61 @@ export class BackgroundBridge {
     this.post({ type: 'RECORDER_STOP' });
   }
 
+  getMcpStatus(): void {
+    this.post({ type: 'GET_MCP_STATUS' });
+  }
+
+  setMcpConfig(config: McpBridgeConfig): void {
+    this.post({ type: 'SET_MCP_CONFIG', config });
+  }
+
+  reconnectMcp(): void {
+    this.post({ type: 'RECONNECT_MCP' });
+  }
+
+  captureAiSnapshot(privacyMode: boolean, stateLabel?: string): Promise<PageStateSnapshot> {
+    const requestId = createId();
+    return new Promise<PageStateSnapshot>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pendingRequests.delete(requestId);
+        reject(new Error('Timeout (15s): gagal memotret halaman aktif.'));
+      }, 15000);
+      this.pendingRequests.set(requestId, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+      this.post({ type: 'AI_CAPTURE_SNAPSHOT', requestId, privacyMode, stateLabel });
+    });
+  }
+
+  preflightAiSelectors(
+    targets: PreflightSelectorTarget[],
+    privacyMode = true
+  ): Promise<{ results: PreflightSelectorResult[]; pageUrl?: string }> {
+    const requestId = createId();
+    return new Promise<{ results: PreflightSelectorResult[]; pageUrl?: string }>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pendingRequests.delete(requestId);
+        reject(new Error('Timeout (15s): gagal mengecek selector di halaman aktif.'));
+      }, 15000);
+      this.pendingRequests.set(requestId, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+      this.post({ type: 'AI_PREFLIGHT_SELECTORS', requestId, targets, privacyMode });
+    });
+  }
+
   dispose(): void {
     this.disposed = true;
     this.syncKeepAlive(false);
+    for (const [, pending] of this.pendingRequests.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('Koneksi bridge ditutup.'));
+    }
+    this.pendingRequests.clear();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

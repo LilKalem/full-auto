@@ -134,13 +134,10 @@ export function getElementReadableText(el: Element): string {
   return normalizeWhitespace(el.getAttribute('aria-label') ?? '');
 }
 
-export function findElementsByText(
-  rawQuery: string,
+function findSpecificTextElements(
+  pattern: string,
   root: Document | ShadowRoot = document
 ): Element[] {
-  const { pattern, index } = parseTextQuery(rawQuery);
-  if (!pattern) return [];
-
   const all: Element[] = [];
   gatherCandidates(root, all);
 
@@ -153,7 +150,7 @@ export function findElementsByText(
 
   // Remove ancestors when a descendant also matches (prevents clicking <div> wrapper)
   const matchedSet = new Set(matched);
-  const specific = matched.filter((el) => {
+  return matched.filter((el) => {
     for (const candidate of matchedSet) {
       if (candidate !== el && el.contains(candidate)) {
         return false;
@@ -161,7 +158,38 @@ export function findElementsByText(
     }
     return true;
   });
+}
 
+export function countElementsByText(
+  rawQuery: string,
+  root: Document | ShadowRoot = document
+): { totalMatches: number; selectedCount: number; hasExplicitIndex: boolean } {
+  const hasExplicitIndex = rawQuery.includes('|');
+  const { pattern, index } = parseTextQuery(rawQuery);
+  if (!pattern) {
+    return { totalMatches: 0, selectedCount: 0, hasExplicitIndex };
+  }
+  const specific = findSpecificTextElements(pattern, root);
+  const totalMatches = specific.length;
+  let selectedCount = 0;
+  if (totalMatches > 0) {
+    if (index === 'last') {
+      selectedCount = 1;
+    } else if (index >= 0 && index < totalMatches) {
+      selectedCount = 1;
+    }
+  }
+  return { totalMatches, selectedCount, hasExplicitIndex };
+}
+
+export function findElementsByText(
+  rawQuery: string,
+  root: Document | ShadowRoot = document
+): Element[] {
+  const { pattern, index } = parseTextQuery(rawQuery);
+  if (!pattern) return [];
+
+  const specific = findSpecificTextElements(pattern, root);
   if (specific.length === 0) return [];
   if (index === 'last') return [specific[specific.length - 1]];
   if (index >= 0 && index < specific.length) return [specific[index]];

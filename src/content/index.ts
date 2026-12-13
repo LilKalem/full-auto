@@ -1,4 +1,5 @@
 import type { BgToContentMessage, ContentToBgMessage } from '../shared/types';
+import { captureFrameSnapshot, checkSelectorsInFrame } from './ai-snapshot';
 import {
   collectElementsData,
   evaluateDomCondition,
@@ -139,6 +140,37 @@ if (!g[GUARD_KEY]) {
         });
         return false;
       }
+    }
+
+    if (message.type === 'AI_CAPTURE_FRAME_SNAPSHOT') {
+      try {
+        const frame = captureFrameSnapshot(document, {
+          frameId: 0,
+          frameIndex: 0,
+          privacyMode: message.privacyMode,
+          maxInteractive: message.maxInteractive,
+        });
+        sendResponse({ ok: true, frame });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return false;
+    }
+
+    if (message.type === 'AI_CHECK_SELECTORS') {
+      try {
+        const hits = checkSelectorsInFrame(message.queries, document);
+        sendResponse({ ok: true, hits });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return false;
     }
 
     if (message.type === 'COLLECT_DATA') {
