@@ -1,5 +1,22 @@
+# Dependencies & build output
 node_modules/
 dist/
 release/
 .vite/
+coverage/
 *.log
+
+# Internal development & agent files
+.agent/
+.agents/
+docs/
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local secrets & env
+.env
+.env.*

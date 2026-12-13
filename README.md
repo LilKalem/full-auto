@@ -110,8 +110,7 @@ full-auto/
 │   └── sidepanel/          # UI Preact (ScenarioTab, DatasetTab, AiTab, SettingsTab, BottomPanel)
 ├── mcp-bridge/             # Paket MCP server terpisah (zero-dependency Node.js >=18)
 ├── scripts/                # Build 3-pass Vite, verifikasi MV3 CSP, icon generator, zip packer
-├── tests/                  # Unit test Vitest (115+ kasus uji)
-└── docs/                   # Dokumentasi arsitektur, katalog aksi, dan spesifikasi teknis
+└── tests/                  # Unit test Vitest (115+ kasus uji)
 ```
 
 ## Perintah Pengembangan
@@ -128,6 +127,5 @@ full-auto/
 
 ## Dokumentasi & Lisensi
 
-- Dokumentasi teknis lengkap: [docs/README.md](./docs/README.md)
 - Panduan MCP Bridge: [mcp-bridge/README.md](./mcp-bridge/README.md)
 - Lisensi: [MIT License](./LICENSE) © 2026 Nafis Muhammad
